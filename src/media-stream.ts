@@ -91,6 +91,8 @@ export class MediaStreamHandler {
   private ttsPlaying = new Map<string, boolean>();
   /** Active TTS playback controllers per stream */
   private ttsActiveControllers = new Map<string, AbortController>();
+  /** Whether inbound STT forwarding is muted while TTS is being streamed */
+  private sttMutedByStream = new Map<string, boolean>();
 
   constructor(config: MediaStreamConfig) {
     this.config = config;
@@ -152,6 +154,9 @@ export class MediaStreamHandler {
 
           case "media":
             if (session && message.media?.payload) {
+              if (this.sttMutedByStream.get(session.streamSid)) {
+                return;
+              }
               // Forward audio to STT
               const audioBuffer = Buffer.from(message.media.payload, "base64");
               session.sttSession.sendAudio(audioBuffer);
@@ -465,6 +470,7 @@ export class MediaStreamHandler {
 
       const entry = queue.shift()!;
       this.ttsActiveControllers.set(streamSid, entry.controller);
+      this.sttMutedByStream.set(streamSid, true);
 
       try {
         await entry.playFn(entry.controller.signal);
@@ -477,6 +483,7 @@ export class MediaStreamHandler {
           entry.reject(error);
         }
       } finally {
+        this.sttMutedByStream.delete(streamSid);
         if (this.ttsActiveControllers.get(streamSid) === entry.controller) {
           this.ttsActiveControllers.delete(streamSid);
         }
@@ -492,6 +499,7 @@ export class MediaStreamHandler {
     this.ttsActiveControllers.get(streamSid)?.abort();
     this.ttsActiveControllers.delete(streamSid);
     this.ttsPlaying.delete(streamSid);
+    this.sttMutedByStream.delete(streamSid);
     this.ttsQueues.delete(streamSid);
   }
 }

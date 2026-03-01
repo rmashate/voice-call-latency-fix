@@ -24,6 +24,7 @@ export type StreamingResponseParams = {
   coreConfig: CoreConfigLike;
   transcript: TranscriptEntry[];
   userMessage?: string;
+  timeoutMs?: number;
 };
 
 const DEFAULT_PROVIDER = "openai";
@@ -32,7 +33,7 @@ const OPENAI_BASE_URL = "https://api.openai.com";
 const MAX_CONTEXT_MESSAGES = 24;
 
 export async function* streamResponse(params: StreamingResponseParams): AsyncGenerator<string> {
-  const { voiceConfig, coreConfig, transcript, userMessage } = params;
+  const { voiceConfig, coreConfig, transcript, userMessage, timeoutMs } = params;
 
   const modelRef = voiceConfig.responseModel || `${DEFAULT_PROVIDER}/${DEFAULT_MODEL}`;
   const slashIndex = modelRef.indexOf("/");
@@ -49,70 +50,85 @@ export async function* streamResponse(params: StreamingResponseParams): AsyncGen
     throw new Error("Unable to stream response: no messages to send");
   }
 
-  const response = await fetch(apiUrl, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model,
-      messages,
-      stream: true,
-    }),
-  });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs ?? 30_000);
+  timeout.unref?.();
 
-  if (!response.ok) {
-    const errorBody = await response.text().catch(() => "");
-    throw new Error(
-      `Streaming response failed (${response.status} ${response.statusText})${
-        errorBody ? `: ${errorBody}` : ""
-      }`,
-    );
-  }
+  try {
+    const response = await fetch(apiUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model,
+        messages,
+        stream: true,
+      }),
+      signal: controller.signal,
+    });
 
-  if (!response.body) {
-    throw new Error("Streaming response missing response body");
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) {
-      break;
+    if (!response.ok) {
+      const errorBody = await response.text().catch(() => "");
+      throw new Error(
+        `Streaming response failed (${response.status} ${response.statusText})${
+          errorBody ? `: ${errorBody}` : ""
+        }`,
+      );
     }
 
-    buffer += decoder.decode(value, { stream: true });
+    if (!response.body) {
+      throw new Error("Streaming response missing response body");
+    }
 
-    let newlineIndex = buffer.indexOf("\n");
-    while (newlineIndex !== -1) {
-      const line = buffer.slice(0, newlineIndex).trim();
-      buffer = buffer.slice(newlineIndex + 1);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
 
-      if (line.startsWith("data:")) {
-        const payload = line.slice(5).trim();
-        if (payload === "[DONE]") {
-          return;
-        }
-
-        if (payload) {
-          try {
-            const parsed = JSON.parse(payload) as StreamChunk;
-            const content = extractDeltaText(parsed);
-            if (content) {
-              yield content;
-            }
-          } catch {
-            // ignore malformed JSON lines
-          }
-        }
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) {
+        break;
       }
 
-      newlineIndex = buffer.indexOf("\n");
+      buffer += decoder.decode(value, { stream: true });
+
+      let newlineIndex = buffer.indexOf("\n");
+      while (newlineIndex !== -1) {
+        const line = buffer.slice(0, newlineIndex).trim();
+        buffer = buffer.slice(newlineIndex + 1);
+
+        if (line.startsWith("data:")) {
+          const payload = line.slice(5).trim();
+          if (payload === "[DONE]") {
+            return;
+          }
+
+          if (payload) {
+            try {
+              const parsed = JSON.parse(payload) as StreamChunk;
+              const content = extractDeltaText(parsed);
+              if (content) {
+                yield content;
+              }
+            } catch {
+              // ignore malformed JSON lines
+            }
+          }
+        }
+
+        newlineIndex = buffer.indexOf("\n");
+      }
     }
+  } catch (error) {
+    console.error(
+      `[voice-call] streamResponse failed (provider=${providerName}, model=${model}, url=${apiUrl})`,
+      error,
+    );
+    throw error;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 

@@ -23,7 +23,9 @@ const STREAMING_TTS_PREFETCH_CHUNKS = 2;
 const STREAMING_CHUNK_MAX_CHARS = 320;
 const STREAMING_CHUNK_MIN_CHARS = 140;
 const STREAMING_CHUNK_MAX_SENTENCES = 3;
-const TURN_AGGREGATION_DELAY_MS = 900;
+const DEFAULT_TURN_DEBOUNCE_MS = 500;
+const DEFAULT_TURN_CONTINUATION_MS = 3000;
+const DEFAULT_ENGLISH_MIN_LATIN_RATIO = 0.7;
 const BARGE_IN_MIN_PARTIAL_CHARS = 4;
 const BARGE_IN_MIN_TRANSCRIPT_CHARS = 2;
 
@@ -118,6 +120,12 @@ export class VoiceCallWebhookServer {
       },
       onTranscript: (providerCallId, transcript) => {
         console.log(`[voice-call] Transcript for ${providerCallId}: ${transcript}`);
+        if (!this.shouldProcessTranscript(transcript)) {
+          console.log(
+            `[voice-call] Dropping non-English/invalid transcript for ${providerCallId}: "${transcript}"`,
+          );
+          return;
+        }
         this.maybeInterruptTtsForBargeIn(providerCallId, transcript, true);
 
         // Look up our internal call ID from the provider call ID
@@ -234,12 +242,10 @@ export class VoiceCallWebhookServer {
       clearTimeout(existing.timer);
     }
 
-    const shouldDelay = this.shouldAggregateTurn(merged);
-    if (!shouldDelay) {
-      this.pendingUserTurns.delete(callId);
-      this.enqueueResponse(callId, merged);
-      return;
-    }
+    const shouldUseContinuationDelay = this.shouldAggregateTurn(merged);
+    const delayMs = shouldUseContinuationDelay
+      ? this.config.streaming?.turnContinuationMs ?? DEFAULT_TURN_CONTINUATION_MS
+      : this.config.streaming?.turnDebounceMs ?? DEFAULT_TURN_DEBOUNCE_MS;
 
     const timer = setTimeout(() => {
       const pending = this.pendingUserTurns.get(callId);
@@ -248,7 +254,7 @@ export class VoiceCallWebhookServer {
       }
       this.pendingUserTurns.delete(callId);
       this.enqueueResponse(callId, pending.text);
-    }, TURN_AGGREGATION_DELAY_MS);
+    }, delayMs);
     timer.unref?.();
 
     this.pendingUserTurns.set(callId, {
@@ -270,6 +276,40 @@ export class VoiceCallWebhookServer {
 
     // If there is no natural sentence ending, hold briefly for possible continuation.
     return !/[.!?]["')\]]*$/.test(trimmed);
+  }
+
+  private shouldProcessTranscript(transcript: string): boolean {
+    const text = transcript.trim();
+    if (!text) {
+      return false;
+    }
+
+    if (!this.config.streaming?.filterNonEnglishTranscripts) {
+      return true;
+    }
+
+    const minLatinRatio =
+      this.config.streaming?.englishMinLatinRatio ?? DEFAULT_ENGLISH_MIN_LATIN_RATIO;
+    return this.isLikelyEnglish(text, minLatinRatio);
+  }
+
+  private isLikelyEnglish(text: string, minLatinRatio: number): boolean {
+    const chars = [...text].filter((ch) => !/\s/u.test(ch));
+    if (chars.length === 0) {
+      return false;
+    }
+
+    let latinOrAsciiCount = 0;
+    for (const ch of chars) {
+      const code = ch.charCodeAt(0);
+      const isAscii = code <= 0x7f;
+      const isLatinScript = /\p{Script=Latin}/u.test(ch);
+      if (isAscii || isLatinScript) {
+        latinOrAsciiCount += 1;
+      }
+    }
+
+    return latinOrAsciiCount / chars.length >= minLatinRatio;
   }
 
   private enqueueResponse(callId: string, message: string): void {
@@ -539,6 +579,7 @@ export class VoiceCallWebhookServer {
           coreConfig: this.coreConfig,
           transcript: call.transcript,
           userMessage,
+          timeoutMs: this.config.responseTimeoutMs,
         })) {
           const chunks = chunker.feed(textDelta);
           for (const chunk of chunks) {
@@ -563,7 +604,10 @@ export class VoiceCallWebhookServer {
         if (err instanceof Error && /Call not found/i.test(err.message)) {
           return;
         }
-        console.warn(`[voice-call] Streaming response failed; falling back:`, err);
+        console.error(
+          `[voice-call] Streaming response failed for call ${callId}; falling back to non-streaming`,
+          err,
+        );
         if (spokeAnyStreamingChunk) {
           await Promise.allSettled(pendingSpeak);
           return;
@@ -572,14 +616,20 @@ export class VoiceCallWebhookServer {
 
       const { generateVoiceResponse } = await import("./response-generator.js");
 
-      const result = await generateVoiceResponse({
-        voiceConfig: this.config,
-        coreConfig: this.coreConfig,
-        callId,
-        from: call.from,
-        transcript: call.transcript,
-        userMessage,
-      });
+      let result: Awaited<ReturnType<typeof generateVoiceResponse>>;
+      try {
+        result = await generateVoiceResponse({
+          voiceConfig: this.config,
+          coreConfig: this.coreConfig,
+          callId,
+          from: call.from,
+          transcript: call.transcript,
+          userMessage,
+        });
+      } catch (fallbackError) {
+        console.error(`[voice-call] Non-streaming response generation failed for ${callId}:`, fallbackError);
+        return;
+      }
 
       if (result.error) {
         console.error(`[voice-call] Response generation error: ${result.error}`);
@@ -594,7 +644,7 @@ export class VoiceCallWebhookServer {
         }
       }
     } catch (err) {
-      console.error(`[voice-call] Auto-response error:`, err);
+      console.error(`[voice-call] Auto-response pipeline error for ${callId}:`, err);
     }
   }
 }

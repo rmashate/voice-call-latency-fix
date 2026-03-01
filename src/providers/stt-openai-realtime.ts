@@ -51,6 +51,7 @@ export interface RealtimeSTTSession {
  */
 export class OpenAIRealtimeSTTProvider {
   readonly name = "openai-realtime";
+  private static readonly MIN_SILENCE_DURATION_MS = 800;
   private apiKey: string;
   private model: string;
   private silenceDurationMs: number;
@@ -62,7 +63,10 @@ export class OpenAIRealtimeSTTProvider {
     }
     this.apiKey = config.apiKey;
     this.model = config.model || "gpt-4o-transcribe";
-    this.silenceDurationMs = config.silenceDurationMs || 1200;
+    this.silenceDurationMs = Math.max(
+      config.silenceDurationMs || 1200,
+      OpenAIRealtimeSTTProvider.MIN_SILENCE_DURATION_MS,
+    );
     this.vadThreshold = config.vadThreshold || 0.5;
   }
 

@@ -230,6 +230,14 @@ export const VoiceCallStreamingConfigSchema = z
     maxPendingConnectionsPerIp: z.number().int().positive().default(4),
     /** Hard cap for all open media stream sockets (pending + active). */
     maxConnections: z.number().int().positive().default(128),
+    /** Delay after transcript completion before triggering a response. */
+    turnDebounceMs: z.number().int().nonnegative().default(500),
+    /** Extended hold window for likely fragmented turns. */
+    turnContinuationMs: z.number().int().nonnegative().default(3000),
+    /** Drop likely non-English transcripts before auto-response. */
+    filterNonEnglishTranscripts: z.boolean().default(true),
+    /** Minimum Latin/ASCII ratio to treat transcript as likely English. */
+    englishMinLatinRatio: z.number().min(0).max(1).default(0.7),
   })
   .strict()
   .default({
@@ -243,6 +251,10 @@ export const VoiceCallStreamingConfigSchema = z
     maxPendingConnections: 32,
     maxPendingConnectionsPerIp: 4,
     maxConnections: 128,
+    turnDebounceMs: 500,
+    turnContinuationMs: 3000,
+    filterNonEnglishTranscripts: true,
+    englishMinLatinRatio: 0.7,
   });
 export type VoiceCallStreamingConfig = z.infer<typeof VoiceCallStreamingConfigSchema>;
 

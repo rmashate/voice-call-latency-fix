@@ -178,4 +178,43 @@ describe("VoiceCallWebhookServer streaming auto-response", () => {
     expect(generateVoiceResponseMock).toHaveBeenCalledTimes(1);
     expect(speak.mock.calls.map((call) => call[1])).toEqual(["Backup answer"]);
   });
+
+  it("merges fragmented turns using continuation delay and final debounce", async () => {
+    vi.useFakeTimers();
+    try {
+      const manager = {
+        getCall: vi.fn(() => createCall()),
+        speak: vi.fn(async () => ({ success: true })),
+      } as unknown as CallManager;
+
+      const server = new VoiceCallWebhookServer(createConfig(), manager, provider, baseCoreConfig);
+      const handleInboundResponseMock = vi.fn(async () => {});
+      (
+        server as unknown as { handleInboundResponse: (id: string, msg: string) => Promise<void> }
+      ).handleInboundResponse = handleInboundResponseMock;
+
+      (server as unknown as { enqueueUserTurn: (id: string, msg: string) => void }).enqueueUserTurn(
+        "call-1",
+        "Are we leveraging",
+      );
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(handleInboundResponseMock).toHaveBeenCalledTimes(0);
+
+      (server as unknown as { enqueueUserTurn: (id: string, msg: string) => void }).enqueueUserTurn(
+        "call-1",
+        "OpenAI's real-time voice API.",
+      );
+      await vi.advanceTimersByTimeAsync(499);
+      expect(handleInboundResponseMock).toHaveBeenCalledTimes(0);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(handleInboundResponseMock).toHaveBeenCalledTimes(1);
+      expect(handleInboundResponseMock).toHaveBeenCalledWith(
+        "call-1",
+        "Are we leveraging OpenAI's real-time voice API.",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

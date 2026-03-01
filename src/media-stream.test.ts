@@ -1,6 +1,6 @@
 import { once } from "node:events";
 import http from "node:http";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { MediaStreamHandler } from "./media-stream.js";
 import type {
@@ -159,6 +159,77 @@ describe("MediaStreamHandler TTS queue", () => {
     await flush();
 
     expect(queuedRan).toBe(false);
+  });
+
+  it("mutes STT forwarding while TTS audio is being sent", async () => {
+    const sendAudioSpy = vi.fn();
+    const sttProvider = {
+      createSession: () => ({
+        connect: async () => {},
+        sendAudio: sendAudioSpy,
+        waitForTranscript: async () => "",
+        onPartial: () => {},
+        onTranscript: () => {},
+        onSpeechStart: () => {},
+        close: () => {},
+        isConnected: () => true,
+      }),
+    } as unknown as OpenAIRealtimeSTTProvider;
+
+    const handler = new MediaStreamHandler({
+      sttProvider,
+      shouldAcceptStream: () => true,
+    });
+    const server = await startWsServer(handler);
+
+    try {
+      const ws = await connectWs(server.url);
+      ws.send(
+        JSON.stringify({
+          event: "start",
+          streamSid: "MZ123",
+          start: { callSid: "CA123", customParameters: { token: "token-123" } },
+        }),
+      );
+      await flush();
+
+      let releaseTts!: () => void;
+      const ttsInFlight = handler.queueTts("MZ123", async () => {
+        await new Promise<void>((resolve) => {
+          releaseTts = resolve;
+        });
+      });
+      await flush();
+
+      ws.send(
+        JSON.stringify({
+          event: "media",
+          streamSid: "MZ123",
+          media: { payload: Buffer.from("test").toString("base64") },
+        }),
+      );
+      await flush();
+      expect(sendAudioSpy).toHaveBeenCalledTimes(0);
+
+      releaseTts();
+      await ttsInFlight;
+      await flush();
+
+      ws.send(
+        JSON.stringify({
+          event: "media",
+          streamSid: "MZ123",
+          media: { payload: Buffer.from("live").toString("base64") },
+        }),
+      );
+      await flush();
+      expect(sendAudioSpy).toHaveBeenCalledTimes(1);
+
+      ws.close();
+      await waitForClose(ws);
+    } finally {
+      await server.close();
+    }
   });
 });
 
