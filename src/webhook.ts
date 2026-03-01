@@ -23,6 +23,9 @@ const STREAMING_TTS_PREFETCH_CHUNKS = 2;
 const STREAMING_CHUNK_MAX_CHARS = 320;
 const STREAMING_CHUNK_MIN_CHARS = 140;
 const STREAMING_CHUNK_MAX_SENTENCES = 3;
+const TURN_AGGREGATION_DELAY_MS = 900;
+const BARGE_IN_MIN_PARTIAL_CHARS = 4;
+const BARGE_IN_MIN_TRANSCRIPT_CHARS = 2;
 
 /**
  * HTTP server for receiving voice call webhooks from providers.
@@ -38,6 +41,18 @@ export class VoiceCallWebhookServer {
 
   /** Media stream handler for bidirectional audio (when streaming enabled) */
   private mediaStreamHandler: MediaStreamHandler | null = null;
+  /** Pending user transcript fragments awaiting aggregation per call. */
+  private pendingUserTurns = new Map<
+    string,
+    {
+      text: string;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  /** Serialize LLM response generation/playback per call to avoid overlap. */
+  private responseChains = new Map<string, Promise<void>>();
+  /** Track whether we already interrupted bot speech in the current speech segment. */
+  private speechBargeInState = new Map<string, { interrupted: boolean }>();
 
   constructor(
     config: VoiceCallConfig,
@@ -103,11 +118,7 @@ export class VoiceCallWebhookServer {
       },
       onTranscript: (providerCallId, transcript) => {
         console.log(`[voice-call] Transcript for ${providerCallId}: ${transcript}`);
-
-        // Clear TTS queue on barge-in (user started speaking, interrupt current playback)
-        if (this.provider.name === "twilio") {
-          (this.provider as TwilioProvider).clearTtsQueue(providerCallId);
-        }
+        this.maybeInterruptTtsForBargeIn(providerCallId, transcript, true);
 
         // Look up our internal call ID from the provider call ID
         const call = this.manager.getCallByProviderCallId(providerCallId);
@@ -132,18 +143,15 @@ export class VoiceCallWebhookServer {
         const callMode = call.metadata?.mode as string | undefined;
         const shouldRespond = call.direction === "inbound" || callMode === "conversation";
         if (shouldRespond) {
-          this.handleInboundResponse(call.callId, transcript).catch((err) => {
-            console.warn(`[voice-call] Failed to auto-respond:`, err);
-          });
+          this.enqueueUserTurn(call.callId, transcript);
         }
       },
       onSpeechStart: (providerCallId) => {
-        if (this.provider.name === "twilio") {
-          (this.provider as TwilioProvider).clearTtsQueue(providerCallId);
-        }
+        this.speechBargeInState.set(providerCallId, { interrupted: false });
       },
       onPartialTranscript: (callId, partial) => {
         console.log(`[voice-call] Partial for ${callId}: ${partial}`);
+        this.maybeInterruptTtsForBargeIn(callId, partial, false);
       },
       onConnect: (callId, streamSid) => {
         console.log(`[voice-call] Media stream connected: ${callId} -> ${streamSid}`);
@@ -176,11 +184,124 @@ export class VoiceCallWebhookServer {
         if (this.provider.name === "twilio") {
           (this.provider as TwilioProvider).unregisterCallStream(callId);
         }
+        this.speechBargeInState.delete(callId);
+        this.clearPendingUserTurn(callId);
+        this.responseChains.delete(callId);
       },
     };
 
     this.mediaStreamHandler = new MediaStreamHandler(streamConfig);
     console.log("[voice-call] Media streaming initialized");
+  }
+
+  private maybeInterruptTtsForBargeIn(
+    providerCallId: string,
+    transcript: string,
+    isFinal: boolean,
+  ): void {
+    if (this.provider.name !== "twilio") {
+      return;
+    }
+
+    const text = transcript.trim();
+    if (!text) {
+      return;
+    }
+
+    const minLength = isFinal ? BARGE_IN_MIN_TRANSCRIPT_CHARS : BARGE_IN_MIN_PARTIAL_CHARS;
+    if (text.length < minLength) {
+      return;
+    }
+
+    const state = this.speechBargeInState.get(providerCallId);
+    if (state?.interrupted) {
+      return;
+    }
+
+    (this.provider as TwilioProvider).clearTtsQueue(providerCallId);
+    this.speechBargeInState.set(providerCallId, { interrupted: true });
+  }
+
+  private enqueueUserTurn(callId: string, transcript: string): void {
+    const text = transcript.trim();
+    if (!text) {
+      return;
+    }
+
+    const existing = this.pendingUserTurns.get(callId);
+    const merged = existing ? `${existing.text} ${text}`.replace(/\s+/g, " ").trim() : text;
+    if (existing) {
+      clearTimeout(existing.timer);
+    }
+
+    const shouldDelay = this.shouldAggregateTurn(merged);
+    if (!shouldDelay) {
+      this.pendingUserTurns.delete(callId);
+      this.enqueueResponse(callId, merged);
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      const pending = this.pendingUserTurns.get(callId);
+      if (!pending) {
+        return;
+      }
+      this.pendingUserTurns.delete(callId);
+      this.enqueueResponse(callId, pending.text);
+    }, TURN_AGGREGATION_DELAY_MS);
+    timer.unref?.();
+
+    this.pendingUserTurns.set(callId, {
+      text: merged,
+      timer,
+    });
+  }
+
+  private shouldAggregateTurn(text: string): boolean {
+    const trimmed = text.trim();
+    if (!trimmed) {
+      return false;
+    }
+
+    // Keep very short utterances open briefly in case VAD split a sentence mid-turn.
+    if (trimmed.length < 24) {
+      return true;
+    }
+
+    // If there is no natural sentence ending, hold briefly for possible continuation.
+    return !/[.!?]["')\]]*$/.test(trimmed);
+  }
+
+  private enqueueResponse(callId: string, message: string): void {
+    const previous = this.responseChains.get(callId) ?? Promise.resolve();
+    const next = previous
+      .catch(() => undefined)
+      .then(async () => {
+        await this.handleInboundResponse(callId, message);
+      })
+      .catch((err) => {
+        console.warn(`[voice-call] Failed to auto-respond:`, err);
+      });
+
+    const tracked = next.finally(() => {
+      if (this.responseChains.get(callId) === tracked) {
+        this.responseChains.delete(callId);
+      }
+    });
+    this.responseChains.set(callId, tracked);
+  }
+
+  private clearPendingUserTurn(providerCallId: string): void {
+    const call = this.manager.getCallByProviderCallId(providerCallId);
+    if (!call) {
+      return;
+    }
+    const pending = this.pendingUserTurns.get(call.callId);
+    if (!pending) {
+      return;
+    }
+    clearTimeout(pending.timer);
+    this.pendingUserTurns.delete(call.callId);
   }
 
   /**
@@ -439,6 +560,9 @@ export class VoiceCallWebhookServer {
           return;
         }
       } catch (err) {
+        if (err instanceof Error && /Call not found/i.test(err.message)) {
+          return;
+        }
         console.warn(`[voice-call] Streaming response failed; falling back:`, err);
         if (spokeAnyStreamingChunk) {
           await Promise.allSettled(pendingSpeak);

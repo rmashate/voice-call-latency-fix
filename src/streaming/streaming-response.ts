@@ -29,6 +29,7 @@ export type StreamingResponseParams = {
 const DEFAULT_PROVIDER = "openai";
 const DEFAULT_MODEL = "gpt-4o-mini";
 const OPENAI_BASE_URL = "https://api.openai.com";
+const MAX_CONTEXT_MESSAGES = 24;
 
 export async function* streamResponse(params: StreamingResponseParams): AsyncGenerator<string> {
   const { voiceConfig, coreConfig, transcript, userMessage } = params;
@@ -196,7 +197,10 @@ function buildMessages(
     messages.push({ role: "system", content: systemPrompt.trim() });
   }
 
-  for (const entry of transcript) {
+  const compactTranscript = compactTranscriptEntries(transcript);
+  const contextWindow = compactTranscript.slice(-MAX_CONTEXT_MESSAGES);
+
+  for (const entry of contextWindow) {
     const text = entry.text?.trim();
     if (!text) {
       continue;
@@ -216,4 +220,28 @@ function buildMessages(
   }
 
   return messages;
+}
+
+function compactTranscriptEntries(transcript: TranscriptEntry[]): TranscriptEntry[] {
+  const compact: TranscriptEntry[] = [];
+
+  for (const entry of transcript) {
+    const text = entry.text?.trim();
+    if (!text) {
+      continue;
+    }
+
+    const previous = compact[compact.length - 1];
+    if (previous && previous.speaker === entry.speaker) {
+      previous.text = `${previous.text} ${text}`.replace(/\s+/g, " ").trim();
+      continue;
+    }
+
+    compact.push({
+      speaker: entry.speaker,
+      text,
+    });
+  }
+
+  return compact;
 }
