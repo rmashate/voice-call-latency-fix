@@ -3,22 +3,50 @@ export type ChatMessage = {
   content: string;
 };
 
-export type StreamingResponseParams = {
-  apiUrl: string;
-  apiKey: string;
-  model: string;
-  messages: ChatMessage[];
-  systemPrompt?: string;
+type TranscriptEntry = {
+  speaker: "user" | "bot";
+  text: string;
 };
 
-export async function* streamResponse(
-  params: StreamingResponseParams,
-): AsyncGenerator<string> {
-  const { apiUrl, apiKey, model, messages, systemPrompt } = params;
+type VoiceConfigLike = {
+  responseModel?: string;
+  responseSystemPrompt?: string;
+};
 
-  const payloadMessages = systemPrompt
-    ? [{ role: "system" as const, content: systemPrompt }, ...messages]
-    : messages;
+type CoreConfigLike = {
+  models?: {
+    providers?: Record<string, Record<string, unknown>>;
+  };
+};
+
+export type StreamingResponseParams = {
+  voiceConfig: VoiceConfigLike;
+  coreConfig: CoreConfigLike;
+  transcript: TranscriptEntry[];
+  userMessage?: string;
+};
+
+const DEFAULT_PROVIDER = "openai";
+const DEFAULT_MODEL = "gpt-4o-mini";
+const OPENAI_BASE_URL = "https://api.openai.com";
+
+export async function* streamResponse(params: StreamingResponseParams): AsyncGenerator<string> {
+  const { voiceConfig, coreConfig, transcript, userMessage } = params;
+
+  const modelRef = voiceConfig.responseModel || `${DEFAULT_PROVIDER}/${DEFAULT_MODEL}`;
+  const slashIndex = modelRef.indexOf("/");
+  const providerName = slashIndex === -1 ? DEFAULT_PROVIDER : modelRef.slice(0, slashIndex);
+  const model = slashIndex === -1 ? modelRef : modelRef.slice(slashIndex + 1);
+
+  const providerConfig = coreConfig.models?.providers?.[providerName];
+  const baseUrl = resolveBaseUrl(providerName, providerConfig);
+  const apiUrl = buildChatCompletionsUrl(baseUrl);
+  const apiKey = resolveApiKey(providerName, providerConfig);
+  const messages = buildMessages(transcript, voiceConfig.responseSystemPrompt, userMessage);
+
+  if (messages.length === 0) {
+    throw new Error("Unable to stream response: no messages to send");
+  }
 
   const response = await fetch(apiUrl, {
     method: "POST",
@@ -28,7 +56,7 @@ export async function* streamResponse(
     },
     body: JSON.stringify({
       model,
-      messages: payloadMessages,
+      messages,
       stream: true,
     }),
   });
@@ -71,10 +99,8 @@ export async function* streamResponse(
 
         if (payload) {
           try {
-            const parsed = JSON.parse(payload) as {
-              choices?: Array<{ delta?: { content?: string } }>;
-            };
-            const content = parsed.choices?.[0]?.delta?.content;
+            const parsed = JSON.parse(payload) as StreamChunk;
+            const content = extractDeltaText(parsed);
             if (content) {
               yield content;
             }
@@ -87,4 +113,107 @@ export async function* streamResponse(
       newlineIndex = buffer.indexOf("\n");
     }
   }
+}
+
+type StreamChunk = {
+  choices?: Array<{
+    delta?: {
+      content?:
+        | string
+        | Array<{
+            type?: string;
+            text?: string;
+          }>;
+    };
+  }>;
+};
+
+function extractDeltaText(chunk: StreamChunk): string {
+  const content = chunk.choices?.[0]?.delta?.content;
+  if (!content) {
+    return "";
+  }
+  if (typeof content === "string") {
+    return content;
+  }
+  return content
+    .map((part) => (part.type === "text" && typeof part.text === "string" ? part.text : ""))
+    .join("");
+}
+
+function resolveBaseUrl(providerName: string, providerConfig?: Record<string, unknown>): string {
+  const rawBaseUrl = providerConfig?.baseUrl;
+  if (typeof rawBaseUrl === "string" && rawBaseUrl.trim()) {
+    return rawBaseUrl.trim();
+  }
+  if (providerName === "openai") {
+    return OPENAI_BASE_URL;
+  }
+  throw new Error(`Unable to stream response: missing baseUrl for provider "${providerName}"`);
+}
+
+function buildChatCompletionsUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  if (trimmed.endsWith("/v1")) {
+    return `${trimmed}/chat/completions`;
+  }
+  return `${trimmed}/v1/chat/completions`;
+}
+
+function resolveApiKey(providerName: string, providerConfig?: Record<string, unknown>): string {
+  const candidateKeys = ["apiKey", "key", "token"];
+  for (const key of candidateKeys) {
+    const value = providerConfig?.[key];
+    if (typeof value === "string" && value.trim()) {
+      return value.trim();
+    }
+  }
+
+  const envKey = providerName.toUpperCase().replace(/[^A-Z0-9]/g, "_") + "_API_KEY";
+  const envValue = process.env[envKey];
+  if (envValue && envValue.trim()) {
+    return envValue.trim();
+  }
+
+  if (providerName === "openai") {
+    const openaiApiKey = process.env.OPENAI_API_KEY;
+    if (openaiApiKey && openaiApiKey.trim()) {
+      return openaiApiKey.trim();
+    }
+  }
+
+  throw new Error(`Unable to stream response: missing API key for provider "${providerName}"`);
+}
+
+function buildMessages(
+  transcript: TranscriptEntry[],
+  systemPrompt?: string,
+  userMessage?: string,
+): ChatMessage[] {
+  const messages: ChatMessage[] = [];
+
+  if (systemPrompt?.trim()) {
+    messages.push({ role: "system", content: systemPrompt.trim() });
+  }
+
+  for (const entry of transcript) {
+    const text = entry.text?.trim();
+    if (!text) {
+      continue;
+    }
+    messages.push({
+      role: entry.speaker === "bot" ? "assistant" : "user",
+      content: text,
+    });
+  }
+
+  const trimmedUserMessage = userMessage?.trim();
+  if (trimmedUserMessage) {
+    const lastMessage = messages[messages.length - 1];
+    if (!lastMessage || lastMessage.role !== "user" || lastMessage.content !== trimmedUserMessage) {
+      messages.push({ role: "user", content: trimmedUserMessage });
+    }
+  }
+
+  return messages;
 }

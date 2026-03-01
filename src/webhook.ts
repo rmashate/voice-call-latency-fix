@@ -14,6 +14,7 @@ import { MediaStreamHandler } from "./media-stream.js";
 import type { VoiceCallProvider } from "./providers/base.js";
 import { OpenAIRealtimeSTTProvider } from "./providers/stt-openai-realtime.js";
 import type { TwilioProvider } from "./providers/twilio.js";
+import { SentenceChunker, streamResponse } from "./streaming/index.js";
 import type { NormalizedEvent, WebhookContext } from "./types.js";
 import { startStaleCallReaper } from "./webhook/stale-call-reaper.js";
 
@@ -383,6 +384,42 @@ export class VoiceCallWebhookServer {
     }
 
     try {
+      const chunker = new SentenceChunker();
+      let spokeAnyStreamingChunk = false;
+
+      try {
+        for await (const textDelta of streamResponse({
+          voiceConfig: this.config,
+          coreConfig: this.coreConfig,
+          transcript: call.transcript,
+          userMessage,
+        })) {
+          const chunks = chunker.feed(textDelta);
+          for (const chunk of chunks) {
+            const speakResult = await this.manager.speak(callId, chunk);
+            if (!speakResult.success) {
+              throw new Error(speakResult.error ?? "Unable to speak streamed chunk");
+            }
+            spokeAnyStreamingChunk = true;
+          }
+        }
+
+        const tail = chunker.flush();
+        if (tail) {
+          const speakResult = await this.manager.speak(callId, tail);
+          if (!speakResult.success) {
+            throw new Error(speakResult.error ?? "Unable to speak streamed chunk");
+          }
+          spokeAnyStreamingChunk = true;
+        }
+
+        if (spokeAnyStreamingChunk) {
+          return;
+        }
+      } catch (err) {
+        console.warn(`[voice-call] Streaming response failed; falling back:`, err);
+      }
+
       const { generateVoiceResponse } = await import("./response-generator.js");
 
       const result = await generateVoiceResponse({
@@ -401,7 +438,10 @@ export class VoiceCallWebhookServer {
 
       if (result.text) {
         console.log(`[voice-call] AI response: "${result.text}"`);
-        await this.manager.speak(callId, result.text);
+        const speakResult = await this.manager.speak(callId, result.text);
+        if (!speakResult.success) {
+          console.error(`[voice-call] Failed to speak fallback response: ${speakResult.error}`);
+        }
       }
     } catch (err) {
       console.error(`[voice-call] Auto-response error:`, err);
