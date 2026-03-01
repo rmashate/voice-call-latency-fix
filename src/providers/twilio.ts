@@ -616,9 +616,12 @@ export class TwilioProvider implements VoiceCallProvider {
 
     const handler = this.mediaStreamHandler;
     const ttsProvider = this.ttsProvider;
+
+    // Synthesize before entering playback queue so subsequent chunks can prepare
+    // while current audio is still being streamed.
+    const muLawAudio = await ttsProvider.synthesizeForTelephony(text);
+
     await handler.queueTts(streamSid, async (signal) => {
-      // Generate audio with core TTS (returns mu-law at 8kHz)
-      const muLawAudio = await ttsProvider.synthesizeForTelephony(text);
       for (const chunk of chunkAudio(muLawAudio, CHUNK_SIZE)) {
         if (signal.aborted) {
           break;

@@ -1,4 +1,6 @@
-const DEFAULT_MAX_LENGTH = 80;
+const DEFAULT_MIN_LENGTH = 80;
+const DEFAULT_MAX_LENGTH = 240;
+const DEFAULT_MAX_SENTENCES = 3;
 
 const ABBREVIATIONS = new Set([
   "mr",
@@ -28,10 +30,20 @@ const ABBREVIATIONS = new Set([
 
 export class SentenceChunker {
   private buffer = "";
+  private readonly minLength: number;
   private readonly maxLength: number;
+  private readonly maxSentences: number;
 
-  constructor(maxLength = DEFAULT_MAX_LENGTH) {
+  constructor(
+    maxLength = DEFAULT_MAX_LENGTH,
+    options: {
+      minLength?: number;
+      maxSentences?: number;
+    } = {},
+  ) {
+    this.minLength = Math.max(1, options.minLength ?? DEFAULT_MIN_LENGTH);
     this.maxLength = maxLength;
+    this.maxSentences = Math.max(1, options.maxSentences ?? DEFAULT_MAX_SENTENCES);
   }
 
   feed(text: string): string[] {
@@ -73,13 +85,37 @@ export class SentenceChunker {
 
   private findSentenceBoundary(): number {
     const boundaryRegex = /[.!?](?=\s|$)/g;
+    const boundaryIndexes: number[] = [];
     let match: RegExpExecArray | null;
+
     while ((match = boundaryRegex.exec(this.buffer))) {
       const index = match.index;
       if (!this.isAbbreviation(index)) {
-        return index;
+        boundaryIndexes.push(index);
       }
     }
+
+    if (boundaryIndexes.length === 0) {
+      return -1;
+    }
+
+    const maxCandidate = boundaryIndexes.filter((index) => index + 1 <= this.maxLength);
+
+    if (this.buffer.length >= this.minLength && maxCandidate.length > 0) {
+      return maxCandidate[maxCandidate.length - 1];
+    }
+
+    if (boundaryIndexes.length >= this.maxSentences) {
+      return boundaryIndexes[this.maxSentences - 1];
+    }
+
+    if (this.buffer.length > this.maxLength) {
+      if (maxCandidate.length > 0) {
+        return maxCandidate[maxCandidate.length - 1];
+      }
+      return boundaryIndexes[0];
+    }
+
     return -1;
   }
 

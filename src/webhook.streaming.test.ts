@@ -97,8 +97,44 @@ describe("VoiceCallWebhookServer streaming auto-response", () => {
       .handleInboundResponse("call-1", "Tell me a joke");
 
     expect(streamResponseMock).toHaveBeenCalledTimes(1);
-    expect(speak.mock.calls.map((call) => call[1])).toEqual(["Hello there.", "How are you today?"]);
+    expect(speak.mock.calls.map((call) => call[1])).toEqual(["Hello there. How are you today?"]);
     expect(generateVoiceResponseMock).not.toHaveBeenCalled();
+  });
+
+  it("pre-queues the next streamed chunk while current playback is still in progress", async () => {
+    streamResponseMock.mockImplementation(async function* () {
+      yield "A".repeat(150) + ".";
+      yield "B".repeat(150) + ".";
+      yield "C".repeat(150) + ".";
+    });
+
+    let resolveFirstSpeak!: () => void;
+    const firstSpeakGate = new Promise<void>((resolve) => {
+      resolveFirstSpeak = resolve;
+    });
+
+    const speak = vi.fn(async () => {
+      if (speak.mock.calls.length === 1) {
+        await firstSpeakGate;
+      }
+      return { success: true };
+    });
+
+    const manager = {
+      getCall: vi.fn(() => createCall()),
+      speak,
+    } as unknown as CallManager;
+
+    const server = new VoiceCallWebhookServer(createConfig(), manager, provider, baseCoreConfig);
+    const responsePromise = (
+      server as unknown as { handleInboundResponse: (id: string, msg: string) => Promise<void> }
+    ).handleInboundResponse("call-1", "Tell me a joke");
+
+    await vi.waitFor(() => expect(speak).toHaveBeenCalledTimes(2));
+    resolveFirstSpeak();
+    await responsePromise;
+
+    expect(speak).toHaveBeenCalledTimes(3);
   });
 
   it("falls back to non-streaming response when streaming fails", async () => {

@@ -19,6 +19,10 @@ import type { NormalizedEvent, WebhookContext } from "./types.js";
 import { startStaleCallReaper } from "./webhook/stale-call-reaper.js";
 
 const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
+const STREAMING_TTS_PREFETCH_CHUNKS = 2;
+const STREAMING_CHUNK_MAX_CHARS = 320;
+const STREAMING_CHUNK_MIN_CHARS = 140;
+const STREAMING_CHUNK_MAX_SENTENCES = 3;
 
 /**
  * HTTP server for receiving voice call webhooks from providers.
@@ -384,8 +388,29 @@ export class VoiceCallWebhookServer {
     }
 
     try {
-      const chunker = new SentenceChunker();
+      const chunker = new SentenceChunker(STREAMING_CHUNK_MAX_CHARS, {
+        minLength: STREAMING_CHUNK_MIN_CHARS,
+        maxSentences: STREAMING_CHUNK_MAX_SENTENCES,
+      });
       let spokeAnyStreamingChunk = false;
+      const pendingSpeak: Array<Promise<void>> = [];
+
+      const queueStreamingSpeak = (chunk: string): void => {
+        const speakPromise = this.manager.speak(callId, chunk).then((speakResult) => {
+          if (!speakResult.success) {
+            throw new Error(speakResult.error ?? "Unable to speak streamed chunk");
+          }
+        });
+
+        pendingSpeak.push(speakPromise);
+        spokeAnyStreamingChunk = true;
+      };
+
+      const drainStreamingSpeak = async (count = 1): Promise<void> => {
+        for (let i = 0; i < count && pendingSpeak.length > 0; i++) {
+          await pendingSpeak.shift();
+        }
+      };
 
       try {
         for await (const textDelta of streamResponse({
@@ -396,28 +421,29 @@ export class VoiceCallWebhookServer {
         })) {
           const chunks = chunker.feed(textDelta);
           for (const chunk of chunks) {
-            const speakResult = await this.manager.speak(callId, chunk);
-            if (!speakResult.success) {
-              throw new Error(speakResult.error ?? "Unable to speak streamed chunk");
+            queueStreamingSpeak(chunk);
+            if (pendingSpeak.length >= STREAMING_TTS_PREFETCH_CHUNKS) {
+              await drainStreamingSpeak();
             }
-            spokeAnyStreamingChunk = true;
           }
         }
 
         const tail = chunker.flush();
         if (tail) {
-          const speakResult = await this.manager.speak(callId, tail);
-          if (!speakResult.success) {
-            throw new Error(speakResult.error ?? "Unable to speak streamed chunk");
-          }
-          spokeAnyStreamingChunk = true;
+          queueStreamingSpeak(tail);
         }
+
+        await drainStreamingSpeak(pendingSpeak.length);
 
         if (spokeAnyStreamingChunk) {
           return;
         }
       } catch (err) {
         console.warn(`[voice-call] Streaming response failed; falling back:`, err);
+        if (spokeAnyStreamingChunk) {
+          await Promise.allSettled(pendingSpeak);
+          return;
+        }
       }
 
       const { generateVoiceResponse } = await import("./response-generator.js");
